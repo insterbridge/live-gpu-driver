@@ -19,7 +19,14 @@ live_gpu_driver/.deps_report
 live_gpu_driver/.staging/
 live_gpu_driver/.staging_*/
 live_gpu_driver/.drivercache/
+live_gpu_driver/.drivercache.new/
+live_gpu_driver/.system.new/
+live_gpu_driver/.ksudirs.tmp.*
+live_gpu_driver/.pl.tmp.*
+live_gpu_driver/.soft_reboot_pending
+live_gpu_driver/skip_mount
 live_gpu_driver/system/vendor/
+live_gpu_driver/system/odm/
 live_gpu_driver/payload/vendor/
 
 # dev

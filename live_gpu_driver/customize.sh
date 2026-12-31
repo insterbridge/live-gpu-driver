@@ -58,25 +58,37 @@ if [ -d "$OLD_DIR" ]; then
   GM_QUIET=1 sh "$OLD_DIR/bin/gpu_mount.sh" unmount >/dev/null 2>&1
 fi
 
-# --- activate NOW so a reboot isn't even needed ---------------------------
+# --- stage / activate based on configured mode ---------------------------
 PERAPP_PKGS=""
+GLOBAL_BACKEND=${GLOBAL_BACKEND:-ksu-native}
 [ -f "$MODPATH/config" ] && . "$MODPATH/config"
+case "$GLOBAL_BACKEND" in
+  ksu-native|bind) ;;
+  *) GLOBAL_BACKEND=ksu-native ;;
+esac
 if [ "$FILES" != "0" ]; then
   if [ -n "$PERAPP_PKGS" ]; then
+    touch "$MODPATH/skip_mount" 2>/dev/null || true
     ui_print " Per-app mode: starting watcher for:"
     for p in $PERAPP_PKGS; do ui_print "    $p"; done
     sh "$MODPATH/bin/perapp.sh" start 2>/dev/null | while IFS= read -r l; do ui_print "$l"; done
     ui_print " (launch/restart those apps to pick up the driver)"
+  elif [ "$GLOBAL_BACKEND" = "ksu-native" ]; then
+    rm -f "$MODPATH/skip_mount"
+    ui_print " Global mode (ksu-native): staging files for KernelSU mount..."
+    sh "$MODPATH/bin/gpu_mount.sh" ksu-stage 2>/dev/null | while IFS= read -r l; do ui_print "$l"; done
+    ui_print " Run metamount.sh (or cold reboot + re-run DFRoot), then soft reboot."
   else
-    ui_print " Global mode: applying mounts..."
+    touch "$MODPATH/skip_mount" 2>/dev/null || true
+    ui_print " Global mode (bind): applying mounts..."
     sh "$MODPATH/bin/gpu_mount.sh" mount 2>/dev/null | while IFS= read -r l; do ui_print "$l"; done
   fi
 fi
 
 ui_print ""
-ui_print " IMPORTANT — late-loaded KernelSU notes:"
-ui_print "  * After EVERY reboot (once KSU is loaded) re-apply:"
-ui_print "      tap 'Action' in the manager, or"
-ui_print "      su -c sh /data/adb/modules/$MODID_NEW/action.sh"
-ui_print "  * Running apps keep the old driver until restarted."
+ui_print " Modes:"
+ui_print "  * Global (KSU Mount — Hidden, default): stages into system/vendor/;"
+ui_print "      hidden from unmounted apps via KernelSU. Apply runs metamount.sh"
+ui_print "      (if present) and prompts for soft reboot."
+ui_print "  * Per-App (Live) / legacy Bind: runtime bind mounts without reboot."
 ui_print "  * Restore stock driver: action.sh unmount"

@@ -42,8 +42,13 @@ GM_QUIET=${GM_QUIET:-0}
 
 # defaults; $MODDIR/config may override
 RESTART_SF=0
+GLOBAL_BACKEND=${GLOBAL_BACKEND:-ksu-native}
 CFG="$MODDIR/config"
 [ -f "$CFG" ] && . "$CFG"
+case "$GLOBAL_BACKEND" in
+  ksu-native|bind) ;;
+  *) GLOBAL_BACKEND=ksu-native ;;
+esac
 
 CMD=mount
 GM_NS_PID=""
@@ -55,7 +60,7 @@ for gm_arg in "$@"; do
     continue
   fi
   case "$gm_arg" in
-    mount|unmount|status|plan|ns|selftest|stage-clean) CMD=$gm_arg; gm_prev=$gm_arg ;;
+    mount|unmount|status|plan|ns|selftest|stage-clean|ksu-stage|ksu-clean) CMD=$gm_arg; gm_prev=$gm_arg ;;
   esac
 done
 
@@ -92,6 +97,8 @@ GM_FIND=$(gm_which find)      || gm_die "find not found"
 GM_LS=$(gm_which ls)          || gm_die "ls not found"
 GM_STAT=$(gm_which stat)      || GM_STAT=""
 GM_CHCON=$(gm_which chcon)    || GM_CHCON=""
+GM_CHOWN=$(gm_which chown)    || GM_CHOWN=""
+GM_CHMOD=$(gm_which chmod)    || GM_CHMOD=""
 GM_GREP=$(gm_which grep)      || gm_die "grep not found"
 GM_DIRNAME=$(gm_which dirname) || gm_die "dirname not found"
 GM_PIDOF=$(gm_which pidof)    || GM_PIDOF=""
@@ -100,8 +107,18 @@ GM_MV=$(gm_which mv)          || gm_die "mv not found"
 GM_CMP=$(gm_which cmp)        || GM_CMP=""
 GM_DU=$(gm_which du)          || GM_DU=""
 
-if [ -z "$GM_NSENTER" ] && [ -z "$GM_BB" ]; then
-  [ "$CMD" = plan ] || gm_die "no nsenter binary found (need toybox nsenter or busybox)"
+gm_need_nsenter=0
+case "$CMD" in
+  ns|selftest) gm_need_nsenter=1 ;;
+  mount) [ "$GLOBAL_BACKEND" = "bind" ] && gm_need_nsenter=1 ;;
+  unmount)
+    if [ "$GLOBAL_BACKEND" = "bind" ] || [ -s "$MODDIR/.saved.mlist" ]; then
+      gm_need_nsenter=1
+    fi
+    ;;
+esac
+if [ "$gm_need_nsenter" = "1" ] && [ -z "$GM_NSENTER" ] && [ -z "$GM_BB" ]; then
+  gm_die "no nsenter binary found (need toybox nsenter or busybox)"
 fi
 
 # run a shell command inside the mount namespace of pid $1
@@ -309,6 +326,25 @@ gm_sibling_label() { # logical dir -> label of first sibling file, or ""
   return 1
 }
 
+# label priority: exact original > known GPU lib in same dir > HAL default.
+# NEVER fall back to a random sibling: many /vendor/lib64 files carry the
+# generic vendor_file label, which the sphal linker DENIES for HAL
+# loading -> "library not found" -> "no vulkan device".
+gm_target_hal_label() { # logical dst -> target SELinux label
+  gm_def="u:object_r:same_process_hal_file:s0"
+  gm_l=$(gm_label_of "${GM_ROOT}$1")
+  if [ -z "$gm_l" ]; then
+    for gm_ref in libgsl.so libadreno_utils.so libCB.so; do
+      gm_l=$(gm_label_of "${GM_ROOT}$("$GM_DIRNAME" "$1")/$gm_ref")
+      [ -n "$gm_l" ] && break
+    done
+  fi
+  if [ -z "$gm_l" ] || [ "$gm_l" = "u:object_r:vendor_file:s0" ]; then
+    gm_l="$gm_def"
+  fi
+  echo "$gm_l"
+}
+
 # clone original labels onto payload sources; make every payload file
 # world-readable (zip-stored modes are untrustworthy: an unreadable .so
 # makes apps' dlopen fail -> "no vulkan device"); verify chcon stuck.
@@ -317,28 +353,10 @@ gm_label_fail=0
 gm_relabel_payload() {
   gm_wtmp="$MODDIR/.want.tmp.$$"
   : > "$gm_wtmp"
-  gm_def="u:object_r:same_process_hal_file:s0"
   while IFS='|' read -r gm_src gm_dst; do
     [ -n "$gm_src" ] || continue
     chmod a+rX "$gm_src" 2>/dev/null
-    # label priority: exact original > known GPU lib in same dir > HAL default.
-    # NEVER fall back to a random sibling: many /vendor/lib64 files carry the
-    # generic vendor_file label, which the sphal linker DENIES for HAL
-    # loading -> "library not found" -> "no vulkan device" (the exact bug
-    # that made every Qualcomm driver package fail system-wide)
-    gm_l=$(gm_label_of "${GM_ROOT}${gm_dst}")
-    if [ -z "$gm_l" ]; then
-      # try a KNOWN GPU library in the same directory (not any sibling)
-      for gm_ref in libgsl.so libadreno_utils.so libCB.so; do
-        gm_l=$(gm_label_of "${GM_ROOT}$("$GM_DIRNAME" "$gm_dst")/$gm_ref")
-        [ -n "$gm_l" ] && break
-      done
-    fi
-    # if still empty or generic vendor_file, use the HAL label — every file
-    # we ship is a GPU HAL library that apps must be able to dlopen
-    if [ -z "$gm_l" ] || [ "$gm_l" = "u:object_r:vendor_file:s0" ]; then
-      gm_l="$gm_def"
-    fi
+    gm_l=$(gm_target_hal_label "$gm_dst")
     if [ -n "$GM_CHCON" ]; then
       "$GM_CHCON" "$gm_l" "$gm_src" 2>>"$LOG" \
         || gm_warn "chcon failed on $gm_src — apps may be denied access"
@@ -360,6 +378,123 @@ gm_relabel_payload() {
     gm_warn "  reboot once after installing the module if you haven't, then"
     gm_warn "  re-apply. (No need to set the device permissive.)"
   fi
+}
+
+# ------------------------------------------------------- ksu-native mode ---
+# Stage $MODDIR/system/vendor/... permissions, ownership, and SELinux labels
+# for KernelSU's built-in mounter / metamodule (meta-magic_mount-rs).
+# Does NOT run mount --bind or nsenter.
+gm_has_manual_bind() {
+  [ -s "$MODDIR/.saved.mlist" ] && return 0
+  if [ -n "$GM_TEST_PIDS" ]; then
+    gm_hpids="$GM_TEST_PIDS"
+  else
+    gm_hpids="1"
+    if [ -n "$GM_PIDOF" ]; then
+      gm_hpids="$gm_hpids $("$GM_PIDOF" zygote64 2>/dev/null) $("$GM_PIDOF" zygote 2>/dev/null)"
+    fi
+  fi
+  for gm_hp in $gm_hpids; do
+    [ -d "/proc/$gm_hp" ] || continue
+    "$GM_GREP" -qF "$MODID/.staging" "/proc/$gm_hp/mountinfo" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+gm_ksu_stage() {
+  [ "$GM_COUNT" -gt 0 ] || gm_die "no payload files under $PAY — select a driver first"
+  if [ -d "$PAY" ]; then
+    [ -n "$GM_CHOWN" ] && { "$GM_CHOWN" 0:0 "$PAY" 2>>"$LOG" || gm_warn "chown 0:0 failed on $PAY"; }
+    [ -n "$GM_CHMOD" ] && { "$GM_CHMOD" 0755 "$PAY" 2>>"$LOG" || gm_warn "chmod 0755 failed on $PAY"; }
+  fi
+  # directories under $PAY (e.g. vendor/, vendor/lib64/, vendor/lib64/hw/, odm/...)
+  gm_dtmp="$MODDIR/.ksudirs.tmp.$$"
+  : > "$gm_dtmp"
+  if [ -d "$PAY" ]; then
+    ( cd "$PAY" && "$GM_FIND" . -mindepth 1 -type d ) 2>/dev/null > "$gm_dtmp"
+  fi
+  while IFS= read -r gm_rd; do
+    [ -n "$gm_rd" ] || continue
+    gm_rd=${gm_rd#./}
+    gm_dp="$PAY/$gm_rd"
+    [ -n "$GM_CHOWN" ] && { "$GM_CHOWN" 0:0 "$gm_dp" 2>>"$LOG" || gm_warn "chown 0:0 failed on $gm_dp"; }
+    [ -n "$GM_CHMOD" ] && { "$GM_CHMOD" 0755 "$gm_dp" 2>>"$LOG" || gm_warn "chmod 0755 failed on $gm_dp"; }
+    if [ -n "$GM_CHCON" ]; then
+      "$GM_CHCON" "u:object_r:vendor_file:s0" "$gm_dp" 2>>"$LOG" \
+        || gm_warn "chcon vendor_file failed on $gm_dp"
+    fi
+  done < "$gm_dtmp"
+  rm -f "$gm_dtmp"
+  # staged files: 0:0, 0644, same_process_hal_file (or matched stock label)
+  gm_wtmp="$MODDIR/.want.tmp.$$"
+  : > "$gm_wtmp"
+  gm_label_fail=0
+  while IFS='|' read -r gm_src gm_dst; do
+    [ -n "$gm_src" ] || continue
+    if [ -n "$GM_CHOWN" ]; then
+      if [ -L "$gm_src" ]; then
+        "$GM_CHOWN" -h 0:0 "$gm_src" 2>>"$LOG" || gm_warn "chown -h 0:0 failed on $gm_src"
+      else
+        "$GM_CHOWN" 0:0 "$gm_src" 2>>"$LOG" || gm_warn "chown 0:0 failed on $gm_src"
+      fi
+    fi
+    if [ ! -L "$gm_src" ] && [ -n "$GM_CHMOD" ]; then
+      "$GM_CHMOD" 0644 "$gm_src" 2>>"$LOG" || gm_warn "chmod 0644 failed on $gm_src"
+    fi
+    gm_l=$(gm_target_hal_label "$gm_dst")
+    if [ -n "$GM_CHCON" ]; then
+      "$GM_CHCON" "$gm_l" "$gm_src" 2>>"$LOG" \
+        || gm_warn "chcon failed on $gm_src — apps may be denied access"
+      gm_now=$(gm_label_of "$gm_src")
+      if [ -n "$gm_now" ] && [ "$gm_now" != "$gm_l" ]; then
+        gm_label_fail=$((gm_label_fail+1))
+        gm_warn "label mismatch on $(basename "$gm_src"): wanted $gm_l, got $gm_now"
+      fi
+    fi
+    echo "$gm_src|$gm_dst|$gm_l" >> "$gm_wtmp"
+  done < "$LIST"
+  mv -f "$gm_wtmp" "$GM_WANT"
+  if [ "$gm_label_fail" -gt 0 ]; then
+    gm_warn "$gm_label_fail staged file(s) have unexpected SELinux labels"
+  fi
+  gm_log "ksu-native: staged $GM_COUNT file(s) under $PAY (0:0, 0644 files, 0755 dirs)"
+}
+
+gm_ksu_clean() {
+  rm -rf "$PAY/vendor" "$PAY/odm"
+  mkdir -p "$PAY"
+  rm -f "$MODDIR/.list" "$MODDIR/.want" "$MODDIR/.plan.files" "$MODDIR/.plan.dirs"
+  gm_log "ksu-native: removed $PAY/vendor (and odm if present)"
+}
+
+gm_ksu_status() {
+  gm_skip="absent"
+  [ -f "$MODDIR/skip_mount" ] && gm_skip="present"
+  echo "== backend: ksu-native (skip_mount: $gm_skip) =="
+  echo "== staged payload ($GM_COUNT file(s)) =="
+  while IFS='|' read -r gm_src gm_dst; do
+    [ -n "$gm_src" ] || continue
+    gm_mode="?"
+    [ -n "$GM_STAT" ] && gm_mode=$("$GM_STAT" -c '%a' "$gm_src" 2>/dev/null || echo "?")
+    gm_lbl=$(gm_label_of "$gm_src")
+    gm_state="STAGED"
+    if [ -n "$GM_CMP" ]; then
+      "$GM_CMP" -s "$gm_src" "${GM_ROOT}${gm_dst}" 2>/dev/null && gm_state="LIVE"
+    elif cmp -s "$gm_src" "${GM_ROOT}${gm_dst}" 2>/dev/null; then
+      gm_state="LIVE"
+    fi
+    echo "  $gm_dst  [mode:$gm_mode] [label:${gm_lbl:-none}] $gm_state"
+  done < "$LIST"
+}
+
+gm_ksu_print_plan() {
+  echo "== backend: ksu-native (KernelSU built-in mounter) =="
+  echo "== plan ($GM_COUNT staged file(s)) =="
+  while IFS='|' read -r gm_src gm_dst; do
+    [ -n "$gm_src" ] || continue
+    echo "  stage: $gm_src -> $gm_dst"
+  done < "$LIST"
+  echo "== no manual bind mounts or nsenter calls; run metamount.sh + soft reboot"
 }
 
 # ------------------------------------------------------------ staging ------
@@ -660,11 +795,15 @@ gm_unmount() {
   # self-healing scan: remove ANY mount carrying our marker, even ones
   # the plan doesn't know about (stale state after driver-clear, a
   # killed apply, a corrupted plan). Repeated passes handle stacking.
+  # In ksu-native mode, match only "$MODID/.staging" so KernelSU's own
+  # magic mount of $MODDIR/system/vendor/... is never detached.
+  gm_scan_mark="$GM_MARKER"
+  [ "${GM_SCAN_STAGE_ONLY:-0}" = "1" ] && gm_scan_mark="$MODID/.staging"
   gm_pass=0
   while [ $gm_pass -lt 3 ]; do
     gm_found=0
     for gm_p in $gm_spids; do
-      gm_mps=$("$GM_GREP" -F "$GM_MARKER" "/proc/$gm_p/mountinfo" 2>/dev/null | awk '{print $5}' | sort -u)
+      gm_mps=$("$GM_GREP" -F "$gm_scan_mark" "/proc/$gm_p/mountinfo" 2>/dev/null | awk '{print $5}' | sort -u)
       for gm_mp in $gm_mps; do
         [ -n "$gm_mp" ] || continue
         gm_found=1
@@ -764,31 +903,66 @@ gm_print_plan() {
 
 # ---------------------------------------------------------------- main -----
 case "$CMD" in
+  ksu-stage)
+    gm_log "--- ksu-stage: $GM_COUNT payload file(s) ---"
+    gm_ksu_stage
+    ;;
+  ksu-clean)
+    gm_log "--- ksu-clean ---"
+    gm_ksu_clean
+    ;;
   mount)
     [ "$GM_COUNT" -gt 0 ] || gm_die "no payload files under $MODDIR/system — add your driver first (see README.md)"
-    gm_log "--- mount: $GM_COUNT payload file(s) ---"
-    gm_prepare_plan
-    gm_relabel_payload
-    # rebuild staging only when the plan is new or staging is missing
-    if [ "$GM_SAVED" != "1" ] || { [ -s "$GM_SPLAN" ] && [ ! -f "$STAGE/.done" ]; }; then
-      gm_build_staging
+    if [ "$GLOBAL_BACKEND" = "ksu-native" ]; then
+      gm_log "--- mount (ksu-native): $GM_COUNT payload file(s) ---"
+      rm -f "$MODDIR/skip_mount"
+      gm_ksu_stage
+      gm_log "ksu-native mode: no manual bind mounts or nsenter performed."
+      gm_log "run metamount.sh (if present) and soft reboot to apply."
+    else
+      gm_log "--- mount: $GM_COUNT payload file(s) ---"
+      gm_prepare_plan
+      gm_relabel_payload
+      # rebuild staging only when the plan is new or staging is missing
+      if [ "$GM_SAVED" != "1" ] || { [ -s "$GM_SPLAN" ] && [ ! -f "$STAGE/.done" ]; }; then
+        gm_build_staging
+      fi
+      gm_collect_ns
+      [ "$GM_NS_COUNT" -gt 0 ] || gm_die "no target namespaces found"
+      gm_apply || gm_die "mount FAILED — mounts were NOT applied. See $LOG (tail it: sh $0 doctor via webui_ctl, or: tail -25 $LOG)"
+      gm_fix_labels_post_mount
+      gm_log "done. Restart apps to load the new driver."
+      gm_log "note: mounts are in-memory — re-run after every reboot (action.sh)."
     fi
-    gm_collect_ns
-    [ "$GM_NS_COUNT" -gt 0 ] || gm_die "no target namespaces found"
-    gm_apply || gm_die "mount FAILED — mounts were NOT applied. See $LOG (tail it: sh $0 doctor via webui_ctl, or: tail -25 $LOG)"
-    gm_fix_labels_post_mount
-    gm_log "done. Restart apps to load the new driver."
-    gm_log "note: mounts are in-memory — re-run after every reboot (action.sh)."
     ;;
   unmount)
     gm_log "--- unmount ---"
-    if [ -s "$MODDIR/.saved.mlist" ]; then
-      GM_MLIST="$MODDIR/.saved.mlist"   # saved plan reflects reality
+    if [ "$GLOBAL_BACKEND" = "ksu-native" ]; then
+      if gm_has_manual_bind; then
+        GM_SCAN_STAGE_ONLY=1
+        if [ -s "$MODDIR/.saved.mlist" ]; then
+          GM_MLIST="$MODDIR/.saved.mlist"
+        else
+          GM_MLIST="$MODDIR/.mlist"
+          : > "$GM_MLIST"
+        fi
+        gm_unmount
+        rm -f "$MODDIR/.saved.list" "$MODDIR/.saved.mlist"
+      else
+        gm_log "ksu-native mode: skipping manual bind unmount (no runtime bind mounts)"
+        if [ -d "$STAGE" ] || [ -n "$(ls -d "$MODDIR"/.staging_* 2>/dev/null)" ]; then
+          gm_stage_clean
+        fi
+      fi
     else
-      gm_build_plan
-      gm_mount_list
+      if [ -s "$MODDIR/.saved.mlist" ]; then
+        GM_MLIST="$MODDIR/.saved.mlist"   # saved plan reflects reality
+      else
+        gm_build_plan
+        gm_mount_list
+      fi
+      gm_unmount
     fi
-    gm_unmount
     ;;
   stage-clean)
     # free staged copies — refuses while they are still a live mount
@@ -797,9 +971,13 @@ case "$CMD" in
     gm_log "staging cleaned"
     ;;
   status)
-    gm_state_load || gm_build_plan
-    gm_collect_ns
-    gm_status
+    if [ "$GLOBAL_BACKEND" = "ksu-native" ]; then
+      gm_ksu_status
+    else
+      gm_state_load || gm_build_plan
+      gm_collect_ns
+      gm_status
+    fi
     ;;
   ns)
     # per-app: apply the plan to exactly ONE pid's mount namespace
@@ -865,8 +1043,12 @@ case "$CMD" in
     fi
     ;;
   plan)
-    gm_build_plan
-    gm_print_plan
+    if [ "$GLOBAL_BACKEND" = "ksu-native" ]; then
+      gm_ksu_print_plan
+    else
+      gm_build_plan
+      gm_print_plan
+    fi
     ;;
 esac
 exit 0

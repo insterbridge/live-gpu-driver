@@ -1,10 +1,39 @@
 # Live GPU Driver Mount — module internals
 
-Runtime GPU driver replacement via bind mounts. Works with
-late-loaded KernelSU (no OverlayFS/Magic Mount required), APatch,
-Magisk, or any root shell.
+GPU driver replacement via KernelSU's built-in mounter (default
+`ksu-native` Global mode) or live runtime bind mounts (`perapp` mode
+and legacy `bind` Global mode). Works with late-loaded KernelSU
+(including DFRoot `meta-magic_mount-rs`), APatch, Magisk, or any root shell.
 
 See the repo's top-level README for usage.
+
+## Modes & markers
+
+- `GLOBAL_BACKEND="ksu-native"` (default, with `PERAPP_PKGS` empty):
+  `bin/gpu_mount.sh` never runs `mount --bind` or `nsenter`. Driver
+  files live in `$MODDIR/system/vendor/...` with `chown 0:0`,
+  `chmod 0644` (dirs `0755`) and `same_process_hal_file` (dirs
+  `vendor_file`) labels. `skip_mount` is **removed** so KernelSU's
+  built-in mounter / metamodule mounts them. Apply (`action.sh` /
+  WebUI) runs `sh /data/adb/metamodule/metamount.sh` if present and
+  marks `.soft_reboot_pending` (containing `boot_id`, cleared
+  automatically after a cold reboot or soft reboot). It never
+  soft-reboots by itself — use `action.sh soft-reboot` or the WebUI's
+  **Soft reboot** button. `service.sh` / `boot-completed.sh` /
+  `late-load.sh` call `autostart.sh` with `GM_RUN_METAMOUNT=0`, so boot
+  hooks never re-run `metamount.sh` or trigger soft reboots.
+  Rollback (`unmount` / `driver-clear`) removes
+  `$MODDIR/system/vendor/` and runs `metamount.sh`. In `ksu-native`
+  unmount, the manual-bind sweep only detaches `$MODID/.staging`
+  mounts — never KernelSU's own magic mounts whose mountinfo source
+  contains the module id.
+- `GLOBAL_BACKEND="bind"` (Global, live) or `PERAPP_PKGS` non-empty:
+  `skip_mount` is **present** (stopping KernelSU's built-in mounter
+  from mounting `$MODDIR/system/vendor/` globally) and the original
+  runtime bind-mount engine runs.
+- `bin/gpu_mount.sh` extra subcommands: `ksu-stage` (fix ownership,
+  modes, SELinux labels on `$MODDIR/system`) and `ksu-clean` (remove
+  `$MODDIR/system/vendor` and `odm`).
 
 ## Architecture
 
@@ -14,10 +43,10 @@ webroot/index.html  →  ksu.exec bridge  →  bin/webui_ctl.sh
                     ┌─────────────────────────┼──────────────────┐
                     ▼                         ▼                  ▼
             bin/gpu_mount.sh         bin/perapp.sh       bin/autostart.sh
-            (mount engine)           (per-app watcher)   (mode selector)
+            (mount / ksu-stage)      (per-app watcher)   (mode selector)
                     │
                     ▼
-            mount -o bind  (via nsenter into init/zygote/SF namespaces)
+   $MODDIR/system/vendor/ (KSU mounter)  OR  mount -o bind (nsenter)
 ```
 
 ## Engine (`bin/gpu_mount.sh`)
@@ -131,6 +160,8 @@ Sections:
 
 `service.sh`, `late-load.sh`, `boot-completed.sh` all call
 `bin/autostart.sh`, which applies whatever mode `config` selects.
-Everything is idempotent. Modern KernelSU runs these even in
-late-load mode; if your root doesn't run scripts, use the WebUI or
-Action button.
+Everything is idempotent. In `ksu-native` Global mode boot hooks only
+ensure `skip_mount` is absent and labels/permissions on
+`$MODDIR/system/vendor/` are correct; KernelSU mounts module files at
+boot (or after `metamount.sh`), and soft reboots are never triggered
+from boot scripts.

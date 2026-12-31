@@ -36,6 +36,9 @@ echo ORIGINAL-VK > "$DEV/vendor/lib64/hw/vulkan.adreno.so"
 
 MOD="$T/live_gpu_driver"
 cp -a "$BASE/live_gpu_driver" "$MOD"
+# Default ksu-native is covered by run_ksunative_tests.sh; this suite
+# exercises the legacy bind-mount backend end-to-end.
+echo 'GLOBAL_BACKEND="bind"' >> "$MOD/config"
 rm -rf "$MOD/.staging" "$MOD"/.staging_* 2>/dev/null || true
 rm -f "$MOD/engine.log" "$MOD"/.saved.* "$MOD"/.list "$MOD"/.plan.* \
       "$MOD"/.mlist "$MOD"/.want "$MOD"/.rev "$MOD"/.watcher.pid 2>/dev/null || true

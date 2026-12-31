@@ -31,6 +31,8 @@ echo ORIGINAL-AUDIO > "$DEV/vendor/lib64/hw/audio.primary.fake.so"
 # ---- module under test (copy so tests don't pollute the source) ---------
 MOD="$T/live_gpu_driver"
 cp -a "$BASE/live_gpu_driver" "$MOD"
+# This suite exercises the legacy runtime bind-mount engine explicitly.
+echo 'GLOBAL_BACKEND="bind"' >> "$MOD/config"
 rm -f "$MOD/engine.log" "$MOD"/.list "$MOD"/.plan.* "$MOD"/.mlist "$MOD"/.want "$MOD"/.rev 2>/dev/null || true
 rm -rf "$MOD/.staging" "$MOD"/.staging_* 2>/dev/null || true
 
